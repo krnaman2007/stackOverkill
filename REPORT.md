@@ -13,6 +13,9 @@
 | 2 | Proportional allocation bug | 1 | HL-102 | Yes |
 | 3 | Stale cached bug | 1 | HL-103 | Yes |
 | 4 | quote cache shared bug | 1 | HL-106 | Yes |
+| 5 | Cached quote mutation bug | 1 | HL-104 | Yes |
+| 6 | Bulk discount split-lines bug | 1 | HL-105 | Yes |
+
 
 
 ## Bugs
@@ -109,6 +112,31 @@ Copy this block once for each bug.
     Before moving `_cache` into `__init__`, `test_price_change_updates_cached_quote` failed with `AssertionError: 0 != 1` on `catalog.lookups` due to
     colliding with `test_basic.py` in the shared class cache.
 - **How you used AI on this bug** (tool, and the most useful hint it gave): syntax ,confirmation bug and hits and guide
+
+
+### Bug 5: Cached quote can be modified by callers
+    - **Stage and ticket:** Stage 1, HL-104
+    - **File and function:** `harbourline/harbor/checkout/quote.py`, `QuoteService.quote`
+    - **Rule it breaks:** The quote returned to the caller should not allow changes to affect the cached quote.
+    - **How to reproduce it:** Get a quote, add a `gift_message` field, and modify the quantity inside `lines`. Request the same quote again. Before the fix, both changes appeared in the second quote.
+    - **Why it happens:** `return self._cache[key]` returned the original cached dictionary directly. This allowed callers to modify the cached data, including nested dictionaries.
+    - **Your fix, and why it is correct:** Imported `deepcopy` from `copy` and changed the return statement to `return deepcopy(self._cache[key])`. This returns an independent copy of the quote, including nested lists and dictionaries.
+    - **A tempting fix that would be wrong, and why:** Using `.copy()` because it only creates a shallow copy. Nested data would still be shared.
+    - **How you checked your fix:** Ran `python -m pytest tests/stage1/test_basic.py -k cached_quote_is_not_mutated_by_caller -v`. The test passed.
+    - **What you tried that did not work:** A shallow copy would not protect nested data.
+    - **How you used AI on this bug:** Used AI to understand the shared data issue, confirm the cause, and identify the need for `deepcopy`.
+
+### Bug 6: Bulk discount not applied across multiple lines of the same product
+    - **Stage and ticket:** Stage 1, HL-105
+    - **File and function:** `harbourline/harbor/checkout/quote.py`, `QuoteService._apply_bulk`
+    - **Rule it breaks:** Bulk discount applies when a customer buys 10 or more units of the same product in total, even if the quantity is split across multiple cart lines. The 5% discount is calculated on the combined quantity and shared across the lines using the coupon allocation rule.
+    - **How to reproduce it:** Add 6 units of the same product on one cart line and 4 units on another. Before the fix, the bulk discount was not applied because neither individual line reached the minimum quantity of 10.
+    - **Why it happens:** The original `_apply_bulk` method checked the quantity of each line separately instead of combining quantities for the same SKU.
+    - **Your fix, and why it is correct:** Grouped cart lines by SKU, calculated the total quantity for each product, and applied the bulk discount when the combined quantity reached 10. The discount was then distributed across the product's lines using `allocate()`.
+    - **A tempting fix that would be wrong, and why:** Applying the discount only to the first line or checking each line independently. This would not correctly handle split quantities.
+    - **How you checked your fix:** Added and ran `test_bulk_discount_split_lines` using 6 and 4 units of the same product. Also checked the discount allocation and related Stage 1 tests.
+    - **What you tried that did not work:** Checking each cart line separately did not detect the combined quantity.
+    - **How you used AI on this bug:** Used AI to understand the bulk discount rule, identify the grouping issue, and guide the smallest required code change.
 
 ## Anything else
 Problems you understood but did not fix, or anything you want the organizers to know.
