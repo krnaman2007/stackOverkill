@@ -2,6 +2,7 @@
 
 from harbor.checkout.discounts import allocate, bulk_discount, coupon_discount
 from harbor.checkout.tax import tax_for
+from copy import deepcopy
 
 SHIPPING_CENTS = 599
 FREE_SHIPPING_OVER_CENTS = 5000
@@ -19,12 +20,28 @@ class QuoteService:
         key = (tuple(cart), coupon)
         if key not in self._cache:
             self._cache[key] = self._build(cart, coupon)
-        return self._cache[key]
+        return deepcopy(self._cache[key])
 
     def _apply_bulk(self, goods) -> None:
+        groups = {}
+
         for line in goods:
-            unit_price = line["gross_cents"] // line["quantity"]
-            line["net_cents"] -= bulk_discount(unit_price, line["quantity"])
+            groups.setdefault(line["sku"], []).append(line)
+
+        for lines in groups.values():
+            quantity = sum(line["quantity"] for line in lines)
+
+            if quantity < 10:
+                continue
+
+            gross = sum(line["gross_cents"] for line in lines)
+            unit_price = gross // quantity
+            discount = bulk_discount(unit_price, quantity)
+
+            shares = allocate(discount, [line["gross_cents"] for line in lines])
+
+            for line, share in zip(lines, shares):
+                line["net_cents"] -= share
 
     def _build(self, cart, coupon) -> dict:
         lines = []

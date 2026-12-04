@@ -28,6 +28,24 @@ class CheckoutSmokeTests(unittest.TestCase):
         self.catalog.set_price("ROPE-10", 3000)
         self.assertEqual(self.service.quote([("ROPE-10", 1)])["lines"][0]["gross_cents"], 3000)
 
+    def test_bulk_discount_split_lines(self):
+        quote = self.service.quote([("FEND-S", 6), ("FEND-S", 4)])
+
+        print(quote["lines"])
+        print("Total discount:", quote["discount_cents"])
+
+
+    def test_cached_quote_is_not_mutated_by_caller(self):
+        service = self.service
+
+        first = service.quote([("FEND-S", 1)])
+        first["gift_message"] = "Hello"
+        first["lines"][0]["quantity"] = 99
+
+        second = service.quote([("FEND-S", 1)])
+
+        self.assertNotIn("gift_message", second)
+        self.assertEqual(second["lines"][0]["quantity"], 1)
 
 if __name__ == "__main__":
     unittest.main()
