@@ -11,11 +11,7 @@ def parse_amount(text: str) -> int:
     if match is None:
         raise ValueError(f"not a money amount: {text!r}")
     sign, whole, fraction = match.groups()
-<<<<<<< HEAD
-    cents = int(whole.replace(",", "")) * 100 + int(fraction or 0)
-=======
     cents = int(whole.replace(",", "")) * 100 + int((fraction or "").ljust(2, "0"))
->>>>>>> 08c089e41ecf5307076ae7e621ea9b2aaa8af518
     return -cents if sign else cents
 
 
