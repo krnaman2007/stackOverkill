@@ -2,7 +2,10 @@
 
 from harbor.checkout.discounts import allocate, bulk_discount, coupon_discount
 from harbor.checkout.tax import tax_for
+<<<<<<< HEAD
 from copy import deepcopy
+=======
+>>>>>>> 08c089e41ecf5307076ae7e621ea9b2aaa8af518
 
 SHIPPING_CENTS = 599
 FREE_SHIPPING_OVER_CENTS = 5000
@@ -10,6 +13,7 @@ GIFT_CARD_PREFIX = "GIFT-"
 
 
 class QuoteService:
+<<<<<<< HEAD
     _cache: dict = {}
 
     def __init__(self, catalog):
@@ -42,6 +46,24 @@ class QuoteService:
 
             for line, share in zip(lines, shares):
                 line["net_cents"] -= share
+=======
+
+    def __init__(self, catalog):
+        self.catalog = catalog
+        self._cache: dict = {}
+
+    def quote(self, cart, coupon=None) -> dict:
+        """cart is a list of (sku, quantity) pairs."""
+        key = (self.catalog.revision, tuple(cart), coupon)
+        if key not in self._cache:
+            self._cache[key] = self._build(cart, coupon)
+        return self._cache[key]
+
+    def _apply_bulk(self, goods) -> None:
+        for line in goods:
+            unit_price = line["gross_cents"] // line["quantity"]
+            line["net_cents"] -= bulk_discount(unit_price, line["quantity"])
+>>>>>>> 08c089e41ecf5307076ae7e621ea9b2aaa8af518
 
     def _build(self, cart, coupon) -> dict:
         lines = []
