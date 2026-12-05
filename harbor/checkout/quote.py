@@ -12,16 +12,6 @@ GIFT_CARD_PREFIX = "GIFT-"
 class QuoteService:
     _cache: dict = {}
 
-    def __init__(self, catalog):
-        self.catalog = catalog
-
-    def quote(self, cart, coupon=None) -> dict:
-        """cart is a list of (sku, quantity) pairs."""
-        key = (tuple(cart), coupon)
-        if key not in self._cache:
-            self._cache[key] = self._build(cart, coupon)
-        return deepcopy(self._cache[key])
-
     def _apply_bulk(self, goods) -> None:
         groups = {}
 
@@ -42,6 +32,17 @@ class QuoteService:
 
             for line, share in zip(lines, shares):
                 line["net_cents"] -= share
+
+    def __init__(self, catalog):
+        self.catalog = catalog
+        self._cache: dict = {}
+
+    def quote(self, cart, coupon=None) -> dict:
+        """cart is a list of (sku, quantity) pairs."""
+        key = (self.catalog.revision, tuple(cart), coupon)
+        if key not in self._cache:
+            self._cache[key] = self._build(cart, coupon)
+        return deepcopy(self._cache[key])
 
     def _build(self, cart, coupon) -> dict:
         lines = []

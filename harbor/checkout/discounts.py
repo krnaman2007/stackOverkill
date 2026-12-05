@@ -45,13 +45,18 @@ def coupon_discount(code: str, eligible_cents: int) -> int:
 
 
 def allocate(total_cents: int, weights: list) -> list:
-    """Split total_cents across lines in proportion to their weights."""
     weight_sum = sum(weights)
     if weight_sum == 0:
         return [0 for _ in weights]
-    pairs = [divmod(total_cents * w, weight_sum) for w in weights]
-    shares = [q for q, _ in pairs]
+
+    shares = [total_cents * w // weight_sum for w in weights]
+    remainders = [(total_cents * w) % weight_sum for w in weights]
+
     spare = total_cents - sum(shares)
-    for i in sorted(range(len(weights)), key=lambda i: (-pairs[i][1], i))[:spare]:
+
+    order = sorted(range(len(weights)), key=lambda i: remainders[i], reverse=True)
+
+    for i in order[:spare]:
         shares[i] += 1
+
     return shares
