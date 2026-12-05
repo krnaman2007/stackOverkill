@@ -2,8 +2,8 @@
 
 ## Team
 
-- **Team name:**
-- **Members:**
+- **Team name:** Bug Busters
+- **Members:** Naman Kumar, Sanskar Gupta
 - **Python version and operating system:** Python 3.14.7 , Windows 11
 - **AI tools used** (or “none”): Antigravity
 
