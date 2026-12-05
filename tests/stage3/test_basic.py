@@ -4,7 +4,7 @@ from pathlib import Path
 
 from harbor.checkout.catalog import Catalog
 from harbor.checkout.quote import QuoteService
-from harbor.dispatch.gateway import PaymentGateway
+from harbor.dispatch.gateway import PaymentGateway, GatewayTimeout
 from harbor.dispatch.service import DispatchService
 from harbor.dispatch.warehouse import Warehouse
 
@@ -44,6 +44,15 @@ class DispatchSmokeTests(unittest.IsolatedAsyncioTestCase):
             return_exceptions=True,
         )
         self.assertEqual(warehouse.on_hand["LAMP-LED"], 0)
+
+    async def test_gateway_timeout_releases_hold(self):
+        service, warehouse, _ = build(["lost_request"] * 3, lamps=1)
+
+        with self.assertRaises(GatewayTimeout):
+            await service.place_order("o-1", [("LAMP-LED", 1)])
+
+        self.assertNotIn("o-1", warehouse.holds)
+        self.assertEqual(await warehouse.read_available("LAMP-LED"), 1)
 
 
 if __name__ == "__main__":

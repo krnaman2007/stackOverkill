@@ -12,9 +12,19 @@
 | 1 | Decimal parser bug | 1 | HL-101 | Yes |
 | 2 | Proportional allocation bug | 1 | HL-102 | Yes |
 | 3 | Stale cached bug | 1 | HL-103 | Yes |
-| 4 | quote cache shared bug | 1 | HL-106 | Yes |
+| 4 | Quote cache shared bug | 1 | HL-106 | Yes |
 | 5 | Cached quote mutation bug | 1 | HL-104 | Yes |
 | 6 | Bulk discount split-lines bug | 1 | HL-105 | Yes |
+| 7 | Event ordering across UTC offsets | 2 | HL-201 | Yes |
+| 8 | Event IDs deduplicated across sources | 2 | HL-202 | Yes |
+| 9 | Partial stock holds on failure | 2 | HL-203 | Yes |
+| 10 | Shallow copies of stock snapshots | 2 | HL-204 | Yes |
+| 11 | Incorrect handling of void events | 2 | HL-205 | Yes |
+| 12 | Hold expiry uses wall-clock offsets / wrong boundary | 2 | HL-206 | Yes |
+| 13 | New idempotency key on each payment retry | 3 | HL-301 | Yes |
+| 14 | Concurrent orders oversell shared SKU | 3 | HL-302 | Yes |
+| 15 | Coupon omitted from charged quote | 3 | HL-303 | Yes |
+| 16 | Holds remain after payment timeout/decline | 3 | HL-304 | Yes* |
 
 
 
@@ -138,5 +148,127 @@ Copy this block once for each bug.
     - **What you tried that did not work:** Checking each cart line separately did not detect the combined quantity.
     - **How you used AI on this bug:** Used AI to understand the bulk discount rule, identify the grouping issue, and guide the smallest required code change.
 
+### Bug 7: Event ordering is incorrect when timestamps have different UTC offsets
+- **Stage and ticket:** Stage 2, HL-201
+- **File and function:** `harbor/inventory/ledger.py`, `_sort_key`
+- **Rule it breaks:** Events must be applied in the order they really happened. If two events happened at the same instant, sort by source name and then by sequence number.
+- **How to reproduce it:** Replay events whose ISO 8601 timestamps use different UTC offsets. Sorting the timestamp strings directly can put them in the wrong chronological order.
+- **Why it happens:** `_sort_key` originally compared the timestamp strings rather than the actual instants they represent.
+- **Your fix, and why it is correct:** Parse `event["at"]` with `datetime.fromisoformat()` and sort by `(parsed_datetime, source, seq)`. Aware datetimes compare by their actual instants, so different UTC offsets are handled correctly; source and sequence still break ties.
+- **A tempting fix that would be wrong, and why:** Sorting the original timestamp strings. Lexicographic order does not necessarily match chronological order when offsets differ.
+- **How you checked your fix:** Ran the Stage 2 test suite; the Stage 2 smoke tests passed.
+- **What you tried that did not work:** Sorting the original timestamp strings; lexical order can differ from chronological order when offsets differ.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to reason about timezone-aware datetime ordering and identify that timestamps must be compared as actual instants.
+
+### Bug 8: Event IDs from different sources were treated as duplicates
+- **Stage and ticket:** Stage 2, HL-202
+- **File and function:** `harbor/inventory/ledger.py`, `replay`
+- **Rule it breaks:** Each source numbers its own events, so an `event_id` is unique only within that source.
+- **How to reproduce it:** Provide events from two different sources that use the same `event_id`. Before the fix, the second event was skipped as a duplicate.
+- **Why it happens:** The `seen` set originally stored only `event["event_id"]`, ignoring the source.
+- **Your fix, and why it is correct:** Use `(event["source"], event["event_id"])` as the identity in the `seen` set. Events are now deduplicated only when both source and event ID match.
+- **A tempting fix that would be wrong, and why:** Continuing to deduplicate by event ID alone would incorrectly discard valid events from another source.
+- **How you checked your fix:** Ran the Stage 2 test suite; all reported Stage 2 smoke tests passed.
+- **What you tried that did not work:** Deduplicating by event ID alone still discarded valid events from other sources.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to trace the duplicate check and identify that the source must be part of event identity.
+
+### Bug 9: A failed stock reservation could leave a partial hold
+- **Stage and ticket:** Stage 2, HL-203
+- **File and function:** `harbor/inventory/reservations.py`, `ReservationBook.reserve`
+- **Rule it breaks:** A hold is all or nothing: either every line is held or nothing changes. A cart may also list the same product on multiple lines.
+- **How to reproduce it:** Request multiple cart lines where a later line cannot be fulfilled, or request the same SKU on multiple lines. The original code created the hold before completing all availability checks, so a failure could leave a partial hold.
+- **Why it happens:** The method inserted an empty hold into `self._holds` and then checked and added lines one by one.
+- **Your fix, and why it is correct:** Aggregate requested quantities by SKU, validate every aggregated quantity against available stock first, and only then create one hold containing the complete `wanted` mapping. If validation fails, no hold has been written.
+- **A tempting fix that would be wrong, and why:** Creating the hold first and deleting it only after a detected failure is more fragile; validating all requested quantities before writing the hold directly preserves the all-or-nothing rule.
+- **How you checked your fix:** Ran `python run_tests.py 2`; the Stage 2 smoke tests passed.
+- **What you tried that did not work:** Writing hold lines one by one and relying on cleanup leaves a partial-state risk; validation needs to happen before writing the hold.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to reason through the all-or-nothing reservation rule and the need to aggregate duplicate SKU lines before validation.
+
+### Bug 10: Stock data was only shallow-copied
+- **Stage and ticket:** Stage 2, HL-204
+- **File and function:** `harbor/inventory/reservations.py`, `ReservationBook.__init__` and `snapshot`
+- **Rule it breaks:** A snapshot is a copy. Changing it must not change the live figures, and the book must not change the data it was created from.
+- **How to reproduce it:** Change a nested value such as `snapshot["ROPE-10"]["on_hand"]` or append to its `history` list. With a shallow copy, the original nested dictionary/list is shared.
+- **Why it happens:** `dict(stock)` and `dict(self._stock)` copy only the outer dictionary.
+- **Your fix, and why it is correct:** Use `copy.deepcopy(stock)` when storing the initial stock and `copy.deepcopy(self._stock)` when returning a snapshot. Nested dictionaries and lists are independent too.
+- **A tempting fix that would be wrong, and why:** Using `dict()` or `.copy()` again would still leave nested objects shared.
+- **How you checked your fix:** A dedicated nested-copy test was suggested. The Stage 2 smoke tests had passed, but they did not by themselves prove this nested-copy behavior.
+- **What you tried that did not work:** A shallow `dict()` / `.copy()` still shares nested dictionaries and lists.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to distinguish shallow and deep copies and identify which nested mutable data must be independent.
+
+### Bug 11: Void events did not cancel the original event correctly
+- **Stage and ticket:** Stage 2, HL-205
+- **File and function:** `harbor/inventory/ledger.py`, `replay`
+- **Rule it breaks:** A `void` cancels the event from the same source whose ID equals `ref`, as if the cancelled event never happened, regardless of kind or event order. Neither the void nor the cancelled event appears in history. Voids are never themselves cancelled.
+- **How to reproduce it:** Put a void before the event it references, or void a `stocktake`. The original reversal approach only subtracted a stored quantity when the referenced event had already been applied, and it could not undo a stocktake. It also recorded the void in history.
+- **Why it happens:** The original replay logic processed a void as a negative adjustment at the point it appeared instead of excluding the referenced event from the replay altogether.
+- **Your fix, and why it is correct:** First collect all `(source, ref)` pairs from void events. During replay, skip every void and every event whose `(source, event_id)` is in that cancelled set. Deduplicate event identities using the same source-and-ID pair. This makes the cancelled event behave as if it never happened, regardless of order or kind.
+- **A tempting fix that would be wrong, and why:** Subtracting the original quantity when the void is encountered cannot correctly reverse every event type, especially `stocktake`, and fails when the void arrives first.
+- **How you checked your fix:** `test_void_cancels_events_regardless_of_order_and_kind` passed.
+- **What you tried that did not work:** Reversing an event when its void is encountered fails if the void appears first and cannot reliably reverse event types such as `stocktake`.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to trace replay ordering and derive the approach of collecting cancellations before applying events.
+
+### Bug 12: Hold expiration did not use real elapsed time or expire at the exact boundary
+- **Stage and ticket:** Stage 2, HL-206
+- **File and function:** `harbor/inventory/reservations.py`, `_now` and `_purge`
+- **Rule it breaks:** The clock returns an aware datetime whose UTC offset may change. All time limits are real elapsed time. A hold lasts 15 minutes and is expired at exactly 15 minutes.
+- **How to reproduce it:** Move the clock across a UTC-offset change, or advance it to exactly 15 minutes after the hold was created. The old comparison used `now > expires_at`, so a hold remained active at the exact expiry instant.
+- **Why it happens:** The code did not normalize clock values to a common timezone and used a strict greater-than comparison.
+- **Your fix, and why it is correct:** Convert `_clock()` to UTC with `.astimezone(timezone.utc)` and change the expiry check to `now >= expires_at`. This compares actual instants and expires the hold at the required boundary.
+- **A tempting fix that would be wrong, and why:** Comparing local clock readings or retaining `>` would mishandle offset changes or leave a hold active for the exact 15-minute boundary.
+- **How you checked your fix:** Ran `python run_tests.py 2`; all 7 reported Stage 2 tests passed, including the corrected offset-change and exact-expiry cases.
+- **What you tried that did not work:** Keeping local-offset comparisons and a strict `>` boundary does not satisfy elapsed-time semantics or expiry at exactly 15 minutes.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to reason about UTC normalization and the inclusive expiry boundary.
+
+### Bug 13: Payment retries used a different idempotency key
+- **Stage and ticket:** Stage 3, HL-301
+- **File and function:** `harbor/dispatch/service.py`, `_take_payment`
+- **Rule it breaks:** A customer must be charged at most once per submission. Payment is tried at most 3 times, and all tries for one submission must use one idempotency key. If the last try times out, the provider must be checked to see whether payment was taken.
+- **How to reproduce it:** Simulate a lost payment reply. The provider may have taken the payment even though the client received `GatewayTimeout`. Retrying with a new key makes the provider treat the retry as a new payment and can charge the customer twice.
+- **Why it happens:** The original code generated a new UUID inside the retry loop, so each attempt used a different key. It also raised immediately after the final timeout without checking the provider.
+- **Your fix, and why it is correct:** Generate the idempotency key once before the retry loop and reuse it for every attempt. On the final timeout, call `await self.gateway.lookup(key)`; return the payment ID if one exists, otherwise raise `GatewayTimeout`. A later fresh submission gets a new key.
+- **A tempting fix that would be wrong, and why:** Generating a fresh key for each retry defeats provider-side idempotency and can create duplicate charges.
+- **How you checked your fix:** `test_lost_reply_charges_once` passed.
+- **What you tried that did not work:** Creating a new key inside each retry would let the provider treat retries as separate payments.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to trace the retry flow and understand why one idempotency key must be reused across attempts, with a lookup after the final timeout.
+
+### Bug 14: Two simultaneous orders could reserve the same last item
+- **Stage and ticket:** Stage 3, HL-302
+- **File and function:** `harbor/dispatch/service.py`, `_hold` and `DispatchService.__init__`
+- **Rule it breaks:** Never hold or sell more than available. Orders with no product in common must not wait for each other. Orders with products in common must finish regardless of cart line order.
+- **How to reproduce it:** Run two buyers concurrently, each requesting the one remaining `LAMP-LED`. Both can read the same available quantity before either writes its hold, causing the final on-hand stock to become `-1`.
+- **Why it happens:** `_hold` performed a check followed by a write across separate `await` points, allowing both orders to pass the availability check.
+- **Your fix, and why it is correct:** Maintain a separate `asyncio.Lock` per SKU. Acquire the locks for an order's SKUs in sorted order, perform the availability checks and write the hold while holding them, and release every acquired lock in a `finally` block. This serializes orders sharing a SKU, allows unrelated SKUs to proceed independently, and avoids deadlocks caused by opposite cart ordering.
+- **A tempting fix that would be wrong, and why:** One global lock would make unrelated orders wait for each other. Acquiring multiple SKU locks in cart order could deadlock when two carts list shared products in opposite orders.
+- **How you checked your fix:** `test_two_buyers_one_lamp` passed.
+- **What you tried that did not work:** A single global lock would block unrelated SKUs; acquiring per-SKU locks in cart order could deadlock. The `_hold` method was also initially indented outside `DispatchService` and had to be moved inside the class.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to identify the check-then-act race and reason about sorted per-SKU locks plus `finally` cleanup for cancellation and exceptions.
+
+### Bug 15: Coupon was not included when calculating the order quote
+- **Stage and ticket:** Stage 3, HL-303
+- **File and function:** `harbor/dispatch/service.py`, `place_order`
+- **Rule it breaks:** The amount charged must equal the quote total for that cart and coupon.
+- **How to reproduce it:** Run `test_coupon_price_is_charged`. The expected charge was `8376`, but the service charged `9307`.
+- **Why it happens:** `place_order` called `self.quotes.quote(cart)` without passing the supplied coupon, so the quote did not include the coupon discount.
+- **Your fix, and why it is correct:** Pass the coupon to the quote call: `self.quotes.quote(cart, coupon)`. The amount used for payment now reflects the cart and coupon.
+- **A tempting fix that would be wrong, and why:** Manually subtracting a discount in `place_order` would duplicate quote/discount logic and risk calculating a different total.
+- **How you checked your fix:** The change was made in `service.py`; the Stage 3 smoke suite later reported all 4 tests passing.
+- **What you tried that did not work:** Manually adjusting the payment amount in `place_order` would duplicate discount logic; the coupon belongs in the quote call.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to compare the charged amount with the expected coupon-adjusted quote and locate the missing coupon argument.
+
+### Bug 16: A failed payment could leave the stock hold behind
+- **Stage and ticket:** Stage 3, HL-304
+- **File and function:** `harbor/dispatch/service.py`, `place_order`
+- **Rule it breaks:** A failed submission must leave nothing held.
+- **How to reproduce it:** Simulate a payment provider outage that ends in `GatewayTimeout`. The original `place_order` deleted the hold only for `PaymentDeclined`, so a timeout could leave the order's stock reserved.
+- **Why it happens:** The cleanup handler did not include `GatewayTimeout`.
+- **Your fix, and why it is correct:** Handle `PaymentDeclined` and `GatewayTimeout` from `_take_payment` in the cleanup path, call `await self.warehouse.delete_hold(order_id)`, and re-raise the exception. Keep `commit_hold` on the successful-payment path only, so a successful payment does not have its hold deleted before commit.
+- **A tempting fix that would be wrong, and why:** Putting `commit_hold` inside a broad `try` whose `except` deletes the hold can delete a hold after payment succeeded and cause `commit_hold` to fail with a missing-hold `KeyError`.
+- **How you checked your fix:** After correcting the cleanup placement, all 4 Stage 3 smoke tests passed. A separate direct test proving that a final `GatewayTimeout` releases the hold and restores availability was still pending when this report was updated.
+- **What you tried that did not work:** A broad exception handler around both payment and `commit_hold` deleted the hold after successful payment and caused `KeyError: 'o-1'`. Cleanup must run only for payment failures; commit belongs on the success path.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to diagnose the `KeyError`, distinguish payment failure from successful payment, and correct the placement of `delete_hold` versus `commit_hold`.
+
 ## Anything else
-Problems you understood but did not fix, or anything you want the organizers to know.
+- `*` HL-304's cleanup behavior passed the 4 Stage 3 smoke tests, but the dedicated direct `GatewayTimeout` hold-cleanup test had not yet been added/run.
+- Stage 2 HL-204's nested-copy test was suggested; the Stage 2 smoke tests alone did not establish that exact case.
+- Stage 3's 4 smoke tests passed after the HL-304 correction. The separate HL-304 timeout cleanup test remained to be added and run.

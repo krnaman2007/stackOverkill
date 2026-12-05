@@ -34,9 +34,10 @@ class DispatchService:
         await self._hold(order_id, wanted)
         try:
             payment_id = await self._take_payment(order_id, quote["total_cents"])
-        except PaymentDeclined:
+        except (PaymentDeclined, GatewayTimeout):
             await self.warehouse.delete_hold(order_id)
             raise
+
         await self.warehouse.commit_hold(order_id)
 
         receipt = {
