@@ -17,16 +17,16 @@ class ReservationError(Exception):
 class ReservationBook:
     def __init__(self, stock, clock):
         """stock is the output of ledger.replay; clock() returns an aware datetime."""
-        self._stock = dict(stock)
+        self._stock = copy.deepcopy(stock)
         self._clock = clock
         self._holds = {}
 
     def _now(self):
-        return self._clock()
+        return self._clock().astimezone(timezone.utc)
 
     def _purge(self):
         now = self._now()
-        for order_id in [o for o, h in self._holds.items() if now > h["expires_at"]]:
+        for order_id in [o for o, h in self._holds.items() if now >= h["expires_at"]]:
             del self._holds[order_id]
 
     def _held(self, sku) -> int:
@@ -49,12 +49,14 @@ class ReservationBook:
             if self._holds[order_id]["lines"] == wanted:
                 return
             raise ReservationError("order already holds different stock")
-        held = {}
-        self._holds[order_id] = {"lines": held, "expires_at": self._now() + HOLD_TIME}
-        for sku, quantity in lines:
+        for sku, quantity in wanted.items():
             if quantity > self.available(sku):
                 raise OutOfStock(sku)
-            held[sku] = held.get(sku, 0) + quantity
+
+        self._holds[order_id] = {
+            "lines": wanted,
+            "expires_at": self._now() + HOLD_TIME
+        }
 
     def release(self, order_id) -> None:
         self._holds.pop(order_id, None)
@@ -68,4 +70,4 @@ class ReservationBook:
             self._stock[sku]["on_hand"] -= quantity
 
     def snapshot(self) -> dict:
-        return dict(self._stock)
+        return copy.deepcopy(self._stock)

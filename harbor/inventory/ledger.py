@@ -1,6 +1,7 @@
 """Rebuilds stock levels from the warehouse event feed."""
 
 import json
+from datetime import datetime
 
 
 def load_events(path) -> list:
@@ -9,16 +10,26 @@ def load_events(path) -> list:
 
 
 def _sort_key(event):
-    return (event["at"], event["source"], event["seq"])
+    return (datetime.fromisoformat(event["at"]), event["source"], event["seq"])
 
 
 def replay(events) -> dict:
     """Return {sku: {"on_hand": int, "history": [event_id, ...]}}."""
+    cancelled = {
+        (event["source"], event["ref"])
+        for event in events
+        if event["kind"] == "void"
+    }
     stock = {}
     seen = set()
     applied = {}
     for event in sorted(events, key=_sort_key):
-        identity = event["event_id"]
+        if event["kind"] == "void":
+            continue
+
+        if (event["source"], event["event_id"]) in cancelled:
+            continue
+        identity = (event["source"], event["event_id"])
         if identity in seen:
             continue
         seen.add(identity)
