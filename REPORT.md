@@ -3,8 +3,8 @@
 ## Team
 - **Team name:**
 - **Members:**
-- **Python version and operating system:**
-- **AI tools used** (or "none"):
+- **Python version and operating system:** Python 3.14.7 , Windows 11
+- **AI tools used** (or "none"): Antigravity
 
 ## Summary
 | # | Short name | Stage | Ticket (or "none") | Fixed? |
@@ -28,7 +28,11 @@
 | 17 | Different SKUs stall during slow payment | 3 | HL-305 | Yes |
 | 18 | Cancelling one caller disrupts a shared submission | 3 | HL-306 | Yes |
 | 19 | Same order ID accepts a different request | 3 | HL-307 | Yes |
-
+| 20 | Partial and multi-SKU return amounts, tax, and shipping miscalculated | 4 | HL-401 | Yes |
+| 21 | Concurrent or pending returns over-claim units | 4 | HL-402 | Yes |
+| 22 | Retries and lost replies cause double refunds | 4 | HL-403 | Yes |
+| 23 | Restock uses fresh key and runs without refund confirmation | 4 | HL-404 | Yes |
+| 24 | In-flight returns lost on restart and aborted on caller cancellation | 4 | HL-405 | Yes |
 
 
 ## Bugs
@@ -307,6 +311,153 @@ Copy this block once for each bug.
 - **How you checked your fix:** Added four Stage 3 tests covering equivalent split quantities, different total quantities, different coupons, and a conflicting cart while the original submission is in flight. Ran `python run_tests.py 3`; all 13 tests passed.
 - **What you tried that did not work:** No alternative implementation was retained; the request key uses aggregated quantities so equivalent cart representations match.
 - **How you used AI on this bug:** Used AI to discuss the order ID checks and help review the tests.
+
+ ### Bug 20: Partial and multi-SKU returns miscalculate amounts, tax, and shipping
+- **Stage and ticket:** Stage 4, HL-401
+- **File and function:** `harbourline/harbor/returns/service.py`, `ReturnsService.request_return` and `ReturnsService.record_sale`
+- **Rule it breaks** (quote from `docs/`):
+    > "A product's **paid amount** is the total of its discounted lines plus its share of tax. The tax charged on each tax class is shared across the
+    returnable products of that class, in proportion to their discounted amounts, in the same way as a coupon (stage 1, rule 3). Products are ordered
+    by their first line in the cart."
+    > "After `k` of the `q` units of a product have been claimed, the total refund for that product is `paid × k / q`, rounded. Each return gets the
+    difference from the previous total."
+    > "Shipping is refunded once, as part of the return that claims the last unclaimed unit of all the goods in the order. Gift cards cannot be
+    returned and do not count." (`docs/stage4_rules.md`)
+- **How to reproduce it** (a test or exact steps, and what happened before your fix):
+    Run `test_partial_returns_with_indivisible_paid_amount` and `test_multi_sku_order_refunds_shipping_once_and_allocates_tax` in
+    `tests/stage4/test_mine.py` (and `test_returns_in_pieces_add_up` in `tests/stage4/test_basic.py`). Before the fix, returning 3 units worth `50`
+    cents one by one refunded `17 + 17 + 17 = 51` cents instead of `50`, and returning 2 different SKUs separately refunded `shipping_cents` twice.
+- **Why it happens:**
+    1. `round_half_up(net, bought) * quantity` rounded per unit and multiplied, drifting from `net` when `net` is not divisible by `bought`.
+    2. `tax_for([(lines[0]["tax_class"], amount)])` recomputed tax per return instead of allocating the order's actual tax per tax class across
+    returnable products.
+    3. `if before + quantity == bought:` checked only whether all units of the single returned SKU were returned, refunding `shipping_cents` once per
+    SKU instead of once per order.
+    4. `record_sale` stored `quote` by reference without `copy.deepcopy(quote)`, allowing caller mutations to affect later refunds.
+- **Your fix, and why it is correct:**
+    Deep-copy `quote` in `record_sale`; compute each product's `paid` amount in `_paid_for` by allocating each tax class's charged tax across
+    returnable products (ordered by first appearance) using `allocate`; compute each return's product refund as `round_half_up(paid * (before +
+    quantity), bought) - round_half_up(paid * before, bought)`; and add `shipping_cents` only when `total_returned + quantity == total_goods` across 
+    all non-gift-card items in the order (skipping the provider call if `amount == 0`).
+- **A tempting fix that would be wrong, and why:**
+    Keeping `round_half_up(net, bought) * quantity` and dumping the rounding remainder onto the last unit of the SKU, or continuing to call
+    `tax_for()` per return. That violates the cumulative `paid × k / q` rule on intermediate returns and can still mismatch the order's class-level
+    rounded tax.
+- **How you checked your fix:**
+    Ran `python run_tests.py 4` including `tests/stage4/test_mine.py` and `tests/stage4/test_basic.py`.
+- **What you tried that did not work:**
+    Nothing — followed the cumulative `paid * k / q` and class-level `allocate` rules directly.
+- **How you used AI on this bug** (tool, and the most useful hint it gave): guidance and confirmation
+
+### Bug: Concurrent or pending returns over-claim units
+- **Stage and ticket:** Stage 4, HL-402
+- **File and function:** `harbourline/harbor/returns/service.py`, `ReturnsService.request_return` and `_claimed`
+- **Rule it breaks** (quote from `docs/`):
+    > "A valid request **claims** its units at once, before any money moves. Its refund amount is fixed at that moment."
+    > "Claimed units stay claimed, whether or not the refund has been confirmed. No units can be claimed twice." (`docs/stage4_rules.md`)
+- **How to reproduce it** (a test or exact steps, and what happened before your fix):
+    Run `test_hl402_concurrent_returns_cannot_overclaim` and `test_hl402_pending_return_keeps_units_claimed` in `tests/stage4/test_mine.py`. Before
+    the fix, two concurrent returns on a 1-unit order both succeeded, and a failed/pending return left the unit unclaimed for a new `return_id`.
+- **Why it happens:**
+    `_returned` only counted `"done"` entries in `self.journal`, which were appended after `await self._send_refund(...)` and `await
+    self.stock_desk.restock(...)`. Concurrent calls passed the quantity check before either wrote `"done"`, and pending calls wrote nothing to the
+    journal.
+- **Your fix, and why it is correct:**
+    Append a `"claim"` entry to `self.journal` synchronously before any `await`, locking in `amount_cents`, `quantity`, and idempotency keys, and
+    count `"claim"` entries in `_claimed` and `total_claimed`.
+- **A tempting fix that would be wrong, and why:**
+    Using an in-memory `set` or `asyncio.Lock` alone without writing `"claim"` to `self.journal`. That would not survive a process restart or keep
+    units claimed after `RefundPending`.
+- **How you checked your fix:**
+    Ran `python run_tests.py 4` including `tests/stage4/test_mine.py`.
+- **What you tried that did not work:**
+    Nothing — persisting `"claim"` entries in `self.journal` before any `await` fixed both concurrency and pending claims.
+- **How you used AI on this bug** (tool, and the most useful hint it gave):
+    guidance and confirmation
+
+
+### Bug: Retries and lost replies cause double refunds
+- **Stage and ticket:** Stage 4, HL-403
+- **File and function:** `harbourline/harbor/returns/service.py`, `ReturnsService.request_return` and `_send_refund`
+- **Rule it breaks** (quote from `docs/`):
+    > "Try the refund at most 3 times per request. If the last try times out, ask the provider whether it was made. If it was not, raise
+    `RefundPending`."
+    > "Sending the same return again resumes it. **Unlike a new order submission, it is the same refund**: same idempotency key and same amount."
+    (`docs/stage4_rules.md`)
+- **How to reproduce it** (a test or exact steps, and what happened before your fix):
+    Run `test_hl403_lost_reply_uses_lookup_and_avoids_double_refund` in `tests/stage4/test_mine.py` with `RefundGateway(script=["lost_reply",
+    "lost_reply", "lost_reply"])`. Before the fix, `_send_refund` raised `RefundPending` even though the gateway had processed the refund, and
+    retrying generated a new key and refunded a second time.
+- **Why it happens:**
+    `_send_refund` created a new `uuid.uuid4().hex` key on every call and never called `await self.gateway.lookup(refund_key)` after the 3rd
+    `RefundTimeout`. `request_return` also only checked `"done"` entries for duplicate `return_id`s.
+- **Your fix, and why it is correct:**
+    Store a single `refund_key` in the `"claim"` journal entry, check `"claim"` at the start of `request_return` to validate/resume matching
+    `return_id`s, and call `await self.gateway.lookup(refund_key)` after 3 timeouts before raising `RefundPending`.
+- **A tempting fix that would be wrong, and why:**
+    Retrying indefinitely or using `return_id` directly without persisting `refund_key` and checking `lookup()`. Calling `lookup()` prevents treating
+    an already-made `"lost_reply"` refund as pending, and persisting `refund_key` in the journal ensures resumed attempts use the exact same key.
+- **How you checked your fix:**
+    Ran `python run_tests.py 4` including `tests/stage4/test_mine.py`.
+- **What you tried that did not work:**
+    Nothing — persisting `refund_key` and checking `gateway.lookup()` solved it.
+- **How you used AI on this bug** (tool, and the most useful hint it gave):
+   guidance and confirmation
+
+
+### Bug: Restock uses fresh key and runs without confirmed-refund state
+- **Stage and ticket:** Stage 4, HL-404
+- **File and function:** `harbourline/harbor/returns/service.py`, `ReturnsService.request_return` and `_execute`
+- **Rule it breaks** (quote from `docs/`):
+    > "Restock only after the refund is confirmed, and exactly once, even if an earlier attempt failed partway." (`docs/stage4_rules.md`)
+- **How to reproduce it** (a test or exact steps, and what happened before your fix):
+    Run `test_hl404_restock_only_after_refund_and_once` in `tests/stage4/test_mine.py`. Before the fix, `restock` was called with a fresh
+    `uuid.uuid4().hex` each time and had no journal checkpoint separating refund confirmation from restocking.
+- **Why it happens:**
+    `request_return` generated a new `uuid.uuid4().hex` on every call to `self.stock_desk.restock(...)` and did not record `"refunded"` or `"done"`
+    checkpoints keyed to the claim.
+- **Your fix, and why it is correct:**
+    Persist `restock_key` on the `"claim"` entry, record a `"refunded"` entry only after `_send_refund` succeeds (or `amount_cents == 0`), and only
+    then call `self.stock_desk.restock(claim["restock_key"], ...)` before appending `"done"`.
+- **A tempting fix that would be wrong, and why:**
+    Restocking before `_send_refund` or generating a new key on retry. Restocking first violates the rule when a refund is still pending, and a fresh
+    key bypasses `StockDesk` deduplication.
+- **How you checked your fix:**
+    Ran `python run_tests.py 4` including `tests/stage4/test_mine.py`.
+- **What you tried that did not work:**
+    Nothing — persisting `restock_key` and `"refunded"`/`"done"` checkpoints fixed it.
+- **How you used AI on this bug** (tool, and the most useful hint it gave):
+     guidance and confirmation
+
+
+### Bug: In-flight returns lost on restart and aborted on caller cancellation
+- **Stage and ticket:** Stage 4, HL-405
+- **File and function:** `harbourline/harbor/returns/service.py`, `ReturnsService.request_return` and `_execute`
+- **Rule it breaks** (quote from `docs/`):
+    > "The process may stop at any moment. A new service given the same journal, gateway and stock desk must follow every rule above, including for
+    returns that were in progress. Anything needed for this must be in the journal **before** the action it protects. Only append to it."
+    > "A caller may be cancelled at any moment and must see the cancellation. Once a refund request has been sent, the return carries on to its
+    normal end. Other callers are not affected." (`docs/stage4_rules.md`)
+- **How to reproduce it** (a test or exact steps, and what happened before your fix):
+    Run `test_hl405_restart_resumes_pending_return` and `test_hl405_cancellation_lets_sent_refund_finish` in `tests/stage4/test_mine.py`. Before the
+    fix, a restarted `ReturnsService` had no record of an in-flight return, and cancelling a caller aborted the refund/restock mid-flight.
+- **Why it happens:**
+    Nothing was appended to `self.journal` until `"done"` at the very end, and `request_return` awaited `_send_refund` and `restock` directly in the
+    caller's task.
+- **Your fix, and why it is correct:**
+    Append `"claim"`, `"refunded"`, and `"done"` to `self.journal` before each protected step so a new `ReturnsService` can resume from any point,
+    and run `_execute` in an `asyncio.Task` stored in `self._inflight[return_id]` awaited via `asyncio.shield(task)` so cancelling a caller raises
+    `CancelledError` to that caller without stopping the return or affecting other callers.
+- **A tempting fix that would be wrong, and why:**
+    Catching `asyncio.CancelledError` and returning normally, or not using `asyncio.shield`. Swallowing `CancelledError` breaks the rule that the
+    cancelled caller must see the cancellation, while omitting `asyncio.shield` cancels the underlying task.
+- **How you checked your fix:**
+    Ran `python run_tests.py 4` including `tests/stage4/test_mine.py`.
+- **What you tried that did not work:**
+    Nothing — journal checkpoints plus `asyncio.create_task` + `asyncio.shield` handled both restarts and cancellation.
+- **How you used AI on this bug** (tool, and the most useful hint it gave):
+    guidance and confirmation bugs
+
 
 ## Anything else
 - Added and ran `test_gateway_timeout_releases_hold` for HL-304.
