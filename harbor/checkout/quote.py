@@ -36,10 +36,17 @@ class QuoteService:
     def __init__(self, catalog):
         self.catalog = catalog
         self._cache: dict = {}
+        self._cache_revision = catalog.revision
 
     def quote(self, cart, coupon=None) -> dict:
         """cart is a list of (sku, quantity) pairs."""
-        key = (self.catalog.revision, tuple(cart), coupon)
+        if self.catalog.revision != self._cache_revision:
+            self._cache.clear()
+            self._cache_revision = self.catalog.revision
+
+        cart = tuple(tuple(line) for line in cart)
+        key = (self.catalog.revision, cart, coupon)
+
         if key not in self._cache:
             self._cache[key] = self._build(cart, coupon)
         return deepcopy(self._cache[key])

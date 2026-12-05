@@ -33,32 +33,49 @@ class DispatchService:
 
         return (tuple(sorted(quantities.items())), coupon)
 
+    @staticmethod
+    def _consume_task_exception(task):
+        if not task.cancelled():
+            task.exception()
+
     async def place_order(self, order_id, cart, coupon=None):
         request_key = self._request_key(cart, coupon)
 
-        if order_id in self._completed:
-            if self._completed_requests[order_id] != request_key:
-                raise OrderConflict(order_id)
+        while True:
+            if order_id in self._completed:
+                if self._completed_requests[order_id] != request_key:
+                    raise OrderConflict(order_id)
 
-            return copy.deepcopy(self._completed[order_id])
+                return copy.deepcopy(self._completed[order_id])
 
-        submission = self._inflight.get(order_id)
+            submission = self._inflight.get(order_id)
 
-        if submission is not None:
-            if submission["request_key"] != request_key:
-                raise OrderConflict(order_id)
+            if submission is not None:
+                if submission["request_key"] != request_key:
+                    raise OrderConflict(order_id)
 
-        if submission is None:
-            submission = {
-                "callers": 0,
-                "payment_started": False,
-                "task": None,
-                "request_key": request_key,
-            }
-            self._inflight[order_id] = submission
-            submission["task"] = asyncio.create_task(
-                self._submit_order(order_id, cart, coupon, submission)
-            )
+                if submission["abandoned"]:
+                    old_task = submission["task"]
+                    await asyncio.wait({old_task})
+                    continue
+
+            if submission is None:
+                submission = {
+                    "callers": 0,
+                    "payment_started": False,
+                    "abandoned": False,
+                    "task": None,
+                    "request_key": request_key,
+                }
+                self._inflight[order_id] = submission
+                submission["task"] = asyncio.create_task(
+                    self._submit_order(order_id, cart, coupon, submission)
+                )
+                submission["task"].add_done_callback(
+                    self._consume_task_exception
+                )
+
+            break
 
         task = submission["task"]
         submission["callers"] += 1
@@ -73,10 +90,12 @@ class DispatchService:
                 and not submission["payment_started"]
                 and not task.done()
             ):
+                submission["abandoned"] = True
                 task.cancel()
 
     async def _submit_order(self, order_id, cart, coupon, submission):
         hold_created = False
+        payment_succeeded = False
 
         try:
             quote = self.quotes.quote(cart, coupon)
@@ -85,14 +104,15 @@ class DispatchService:
             for sku, quantity in cart:
                 wanted[sku] = wanted.get(sku, 0) + quantity
 
-            await self._hold(order_id, wanted)
             hold_created = True
+            await self._hold(order_id, wanted)
 
             payment_id = await self._take_payment(
                 order_id,
                 quote["total_cents"],
                 submission,
             )
+            payment_succeeded = True
 
             await self.warehouse.commit_hold(order_id)
 
@@ -107,17 +127,10 @@ class DispatchService:
 
             return receipt
 
-        except asyncio.CancelledError:
-            if hold_created:
-                await self.warehouse.delete_hold(order_id)
-            raise
-
-        except (PaymentDeclined, GatewayTimeout):
-            if hold_created:
-                await self.warehouse.delete_hold(order_id)
-            raise
-
         finally:
+            if hold_created and not payment_succeeded:
+                await self.warehouse.delete_hold(order_id)
+
             if self._inflight.get(order_id) is submission:
                 self._inflight.pop(order_id, None)
 

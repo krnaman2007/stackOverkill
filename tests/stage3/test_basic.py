@@ -1,7 +1,7 @@
 
 import asyncio
 import unittest
-import pytest
+import gc
 from pathlib import Path
 
 from harbor.checkout.catalog import Catalog
@@ -21,6 +21,7 @@ def build(script=(), lamps=5):
 
 
 class DispatchSmokeTests(unittest.IsolatedAsyncioTestCase):
+
     async def test_order_succeeds(self):
         service, warehouse, gateway = build()
         await service.place_order("o-1", [("LAMP-LED", 1)])
@@ -149,6 +150,73 @@ class DispatchSmokeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("o-before", warehouse.holds)
         self.assertEqual(gateway.charges, [])
 
+    async def test_new_caller_waits_for_abandoned_submission_cleanup(self):
+        service, warehouse, gateway = build(lamps=1)
+
+        write_started = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+
+        original_write_hold = warehouse.write_hold
+        original_delete_hold = warehouse.delete_hold
+
+        write_calls = 0
+
+        async def slow_write_hold(order_id, wanted):
+            nonlocal write_calls
+            write_calls += 1
+
+            await original_write_hold(order_id, wanted)
+
+            if write_calls == 1:
+                write_started.set()
+                await asyncio.Event().wait()
+
+        async def slow_delete_hold(order_id):
+            cleanup_started.set()
+            await release_cleanup.wait()
+            await original_delete_hold(order_id)
+
+        warehouse.write_hold = slow_write_hold
+        warehouse.delete_hold = slow_delete_hold
+
+        first_caller = asyncio.create_task(
+            service.place_order("o-retry", [("LAMP-LED", 1)])
+        )
+
+        try:
+            await asyncio.wait_for(write_started.wait(), timeout=2)
+
+            first_caller.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await first_caller
+
+            await asyncio.wait_for(cleanup_started.wait(), timeout=2)
+
+            second_caller = asyncio.create_task(
+                service.place_order("o-retry", [("LAMP-LED", 1)])
+            )
+
+            await asyncio.sleep(0)
+            self.assertFalse(second_caller.done())
+
+            release_cleanup.set()
+
+            result = await asyncio.wait_for(second_caller, timeout=3)
+
+            self.assertEqual(result["order_id"], "o-retry")
+            self.assertIn("o-retry", service._completed)
+            self.assertNotIn("o-retry", warehouse.holds)
+            self.assertEqual(warehouse.on_hand["LAMP-LED"], 0)
+            self.assertEqual(len(gateway.charges), 1)
+
+        finally:
+            release_cleanup.set()
+
+            if not first_caller.done():
+                first_caller.cancel()
+
     async def test_cancel_after_payment_does_not_stop_submission(self):
         started = asyncio.Event()
         release = asyncio.Event()
@@ -185,8 +253,6 @@ class DispatchSmokeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("o-after", service._completed)
         self.assertEqual(warehouse.on_hand["LAMP-LED"], 0)
-
-    # HL-307 tests
 
     async def test_same_order_id_same_total_quantities_is_reused(self):
         service, _, gateway = build()
@@ -261,6 +327,133 @@ class DispatchSmokeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first_result["order_id"], "o-repeat")
         self.assertEqual(len(gateway.charges), 1)
+
+    async def test_cancel_during_hold_write_releases_hold(self):
+        service, warehouse, _ = build(lamps=1)
+
+        write_started = asyncio.Event()
+        allow_write_to_finish = asyncio.Event()
+
+        original_write_hold = warehouse.write_hold
+
+        async def slow_write_hold(order_id, wanted):
+            await original_write_hold(order_id, wanted)
+            write_started.set()
+            await allow_write_to_finish.wait()
+
+        warehouse.write_hold = slow_write_hold
+
+        task = asyncio.create_task(
+            service.place_order(
+                "o-cancel",
+                [("LAMP-LED", 1)],
+            )
+        )
+
+        await asyncio.wait_for(write_started.wait(), timeout=2)
+        task.cancel()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertNotIn("o-cancel", warehouse.holds)
+
+    async def test_unexpected_payment_error_releases_hold(self):
+        service, warehouse, _ = build(lamps=1)
+
+        async def failing_payment(order_id, amount_cents, submission=None):
+            raise RuntimeError("Unexpected payment error")
+
+        service._take_payment = failing_payment
+
+        with self.assertRaises(RuntimeError):
+            await service.place_order(
+                "o-runtime",
+                [("LAMP-LED", 1)],
+            )
+
+        self.assertNotIn("o-runtime", warehouse.holds)
+        self.assertEqual(
+            await warehouse.read_available("LAMP-LED"),
+            1,
+        )
+
+    async def test_commit_failure_after_payment_keeps_hold(self):
+        service, warehouse, _ = build(lamps=1)
+
+        async def successful_payment(order_id, amount_cents, submission=None):
+            return "payment-success"
+
+        async def failing_commit(order_id):
+            raise RuntimeError("Commit failed")
+
+        service._take_payment = successful_payment
+        warehouse.commit_hold = failing_commit
+
+        with self.assertRaises(RuntimeError):
+            await service.place_order(
+                "o-commit-fail",
+                [("LAMP-LED", 1)],
+            )
+
+        self.assertIn("o-commit-fail", warehouse.holds)
+
+    async def test_background_task_exception_is_retrieved(self):
+        service, _, _ = build(lamps=1)
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        loop = asyncio.get_running_loop()
+        previous_handler = loop.get_exception_handler()
+        loop_errors = []
+
+        loop.set_exception_handler(
+            lambda loop, context: loop_errors.append(context)
+        )
+
+        async def failing_payment(order_id, amount_cents, submission=None):
+            submission["payment_started"] = True
+            started.set()
+            await release.wait()
+            raise RuntimeError("Background payment failure")
+
+        service._take_payment = failing_payment
+
+        caller = asyncio.create_task(
+            service.place_order("o-background", [("LAMP-LED", 1)])
+        )
+
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+
+            caller.cancel()
+
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+
+            release.set()
+
+            for _ in range(100):
+                if not service._inflight:
+                    break
+                await asyncio.sleep(0)
+
+            await asyncio.sleep(0)
+            gc.collect()
+            await asyncio.sleep(0)
+
+            self.assertFalse(
+                any(
+                    "Task exception was never retrieved"
+                    in context.get("message", "")
+                    for context in loop_errors
+                )
+            )
+
+        finally:
+            release.set()
+            loop.set_exception_handler(previous_handler)
 
 
 if __name__ == "__main__":

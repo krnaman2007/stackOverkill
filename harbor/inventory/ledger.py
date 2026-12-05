@@ -10,7 +10,11 @@ def load_events(path) -> list:
 
 
 def _sort_key(event):
-    return (datetime.fromisoformat(event["at"]), event["source"], event["seq"])
+    timestamp = event["at"]
+    if timestamp.endswith("Z"):
+        timestamp = timestamp[:-1] + "+00:00"
+
+    return (datetime.fromisoformat(timestamp), event["source"], event["seq"])
 
 
 def replay(events) -> dict:

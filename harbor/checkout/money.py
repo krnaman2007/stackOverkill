@@ -2,8 +2,7 @@
 
 import re
 
-_AMOUNT = re.compile(r"^(-)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$")
-
+_AMOUNT = re.compile(r"^(-)?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?$")
 
 def parse_amount(text: str) -> int:
     """Turn a price string from the catalog feed into cents."""

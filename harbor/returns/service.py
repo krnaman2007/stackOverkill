@@ -32,10 +32,49 @@ class ReturnsService:
     def _find(self, kind, field, value):
         return next((e for e in self.journal if e["type"] == kind and e[field] == value), None)
 
+    def _tax_breakdown(self, quote):
+        class_nets = {}
+
+        for line in quote["lines"]:
+            tc = line["tax_class"]
+            class_nets[tc] = class_nets.get(tc, 0) + line["net_cents"]
+
+        calculated = {
+            tc: tax_for([(tc, net)])
+            for tc, net in class_nets.items()
+        }
+
+        recorded_total = quote["tax_cents"]
+        calculated_total = sum(calculated.values())
+
+        if recorded_total == calculated_total:
+            return calculated
+
+        if calculated_total == 0:
+            if recorded_total == 0:
+                return calculated
+            if len(calculated) == 1:
+                return {next(iter(calculated)): recorded_total}
+            raise ValueError("cannot allocate recorded tax across tax classes")
+
+        shares = allocate(
+            recorded_total,
+            list(calculated.values()),
+        )
+
+        return dict(zip(calculated.keys(), shares))
+
     def record_sale(self, order_id, payment_id, quote) -> None:
         if self._find("sale", "order_id", order_id) is None:
-            self.journal.append({"type": "sale", "order_id": order_id,
-                                    "payment_id": payment_id, "quote": copy.deepcopy(quote)})
+            saved_quote = copy.deepcopy(quote)
+            saved_quote["tax_by_class"] = self._tax_breakdown(saved_quote)
+
+            self.journal.append({
+                "type": "sale",
+                "order_id": order_id,
+                "payment_id": payment_id,
+                "quote": saved_quote,
+            })
 
     def _claimed(self, order_id, sku) -> int:
         return sum(e["quantity"] for e in self.journal
@@ -52,7 +91,10 @@ class ReturnsService:
         tc = products[sku]["tax_class"]
         class_skus = [s for s, p in products.items() if p["tax_class"] == tc]
         class_net = sum(line["net_cents"] for line in quote["lines"] if line["tax_class"] == tc)
-        class_tax = 0 if quote["tax_cents"] == 0 else tax_for([(tc, class_net)])
+        if "tax_by_class" in quote:
+            class_tax = quote["tax_by_class"].get(tc, 0)
+        else:
+            class_tax = 0 if quote["tax_cents"] == 0 else tax_for([(tc, class_net)])
         tax_shares = allocate(class_tax, [products[s]["net"] for s in class_skus])
         return products[sku]["net"] + tax_shares[class_skus.index(sku)]
 

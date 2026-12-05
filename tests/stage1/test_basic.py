@@ -1,8 +1,11 @@
+
 import unittest
 from pathlib import Path
 
 from harbor.checkout.catalog import Catalog
 from harbor.checkout.quote import QuoteService
+from harbor.checkout.tax import tax_for
+from harbor.checkout.money import parse_amount
 
 CATALOG = Path(__file__).resolve().parents[2] / "data" / "catalog.csv"
 
@@ -31,9 +34,11 @@ class CheckoutSmokeTests(unittest.TestCase):
     def test_bulk_discount_split_lines(self):
         quote = self.service.quote([("FEND-S", 6), ("FEND-S", 4)])
 
-        print(quote["lines"])
-        print("Total discount:", quote["discount_cents"])
-
+        self.assertEqual(quote["discount_cents"], 925)
+        self.assertEqual(
+            sum(line["net_cents"] for line in quote["lines"]),
+            17575,
+        )
 
     def test_cached_quote_is_not_mutated_by_caller(self):
         service = self.service
@@ -46,6 +51,46 @@ class CheckoutSmokeTests(unittest.TestCase):
 
         self.assertNotIn("gift_message", second)
         self.assertEqual(second["lines"][0]["quantity"], 1)
+
+    def test_tax_groups_lines_by_tax_class(self):
+        self.assertEqual(
+            tax_for([("standard", 1), ("standard", 6)]),
+            1,
+        )
+
+    def test_tax_uses_half_up_rounding(self):
+        self.assertEqual(tax_for([("standard", 200)]), 17)
+        self.assertEqual(tax_for([("standard", 1000)]), 83)
+
+    def test_quote_cache_accepts_list_style_cart_lines(self):
+        cart = [["FEND-S", 1]]
+
+        first = self.service.quote(cart)
+        second = self.service.quote(cart)
+
+        self.assertEqual(first, second)
+
+    def test_quote_cache_clears_old_catalog_revisions(self):
+        cart = [["FEND-S", 1]]
+
+        self.service.quote(cart)
+        self.assertEqual(len(self.service._cache), 1)
+
+        self.catalog.revision += 1
+        self.service.quote(cart)
+
+        self.assertEqual(len(self.service._cache), 1)
+        self.assertTrue(
+            all(key[0] == self.catalog.revision for key in self.service._cache)
+        )
+
+    def test_parse_amount_rejects_unicode_digits(self):
+        with self.assertRaises(ValueError):
+            parse_amount("١٢")
+
+        with self.assertRaises(ValueError):
+            parse_amount("१२")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -113,5 +113,32 @@ class InventorySmokeTests(unittest.TestCase):
         current[0] = NOW + timedelta(minutes=15)
         self.assertEqual(book.available("ROPE"), 10)
 
+    def test_sort_key_accepts_z_timestamp(self):
+        events = [
+            {
+                "source": "dock",
+                "event_id": "E1",
+                "seq": 1,
+                "at": "2026-12-05T10:30:00Z",
+                "kind": "receive",
+                "sku": "ROPE",
+                "qty": 10,
+            },
+            {
+                "source": "dock",
+                "event_id": "E2",
+                "seq": 2,
+                "at": "2026-12-05T11:30:00Z",
+                "kind": "receive",
+                "sku": "ROPE",
+                "qty": 5,
+            },
+        ]
+
+        result = replay(events)
+
+        self.assertEqual(result["ROPE"]["on_hand"], 15)
+        self.assertEqual(result["ROPE"]["history"], ["E1", "E2"])
+
 if __name__ == "__main__":
     unittest.main()
