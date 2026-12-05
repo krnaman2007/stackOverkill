@@ -1,3 +1,4 @@
+
 """Takes an order from cart to paid."""
 
 import copy
@@ -20,33 +21,105 @@ class DispatchService:
         self.warehouse = warehouse
         self.gateway = gateway
         self._completed = {}
+        self._completed_requests = {}
         self._sku_locks = {}
+        self._inflight = {}
 
-    async def place_order(self, order_id, cart, coupon=None) -> dict:
+    def _request_key(self, cart, coupon):
+        quantities = {}
+
+        for sku, quantity in cart:
+            quantities[sku] = quantities.get(sku, 0) + quantity
+
+        return (tuple(sorted(quantities.items())), coupon)
+
+    async def place_order(self, order_id, cart, coupon=None):
+        request_key = self._request_key(cart, coupon)
+
         if order_id in self._completed:
+            if self._completed_requests[order_id] != request_key:
+                raise OrderConflict(order_id)
+
             return copy.deepcopy(self._completed[order_id])
 
-        quote = self.quotes.quote(cart, coupon)
-        wanted = {}
-        for sku, quantity in cart:
-            wanted[sku] = wanted.get(sku, 0) + quantity
+        submission = self._inflight.get(order_id)
 
-        await self._hold(order_id, wanted)
+        if submission is not None:
+            if submission["request_key"] != request_key:
+                raise OrderConflict(order_id)
+
+        if submission is None:
+            submission = {
+                "callers": 0,
+                "payment_started": False,
+                "task": None,
+                "request_key": request_key,
+            }
+            self._inflight[order_id] = submission
+            submission["task"] = asyncio.create_task(
+                self._submit_order(order_id, cart, coupon, submission)
+            )
+
+        task = submission["task"]
+        submission["callers"] += 1
+
         try:
-            payment_id = await self._take_payment(order_id, quote["total_cents"])
-        except (PaymentDeclined, GatewayTimeout):
-            await self.warehouse.delete_hold(order_id)
+            return copy.deepcopy(await asyncio.shield(task))
+        finally:
+            submission["callers"] -= 1
+
+            if (
+                submission["callers"] == 0
+                and not submission["payment_started"]
+                and not task.done()
+            ):
+                task.cancel()
+
+    async def _submit_order(self, order_id, cart, coupon, submission):
+        hold_created = False
+
+        try:
+            quote = self.quotes.quote(cart, coupon)
+
+            wanted = {}
+            for sku, quantity in cart:
+                wanted[sku] = wanted.get(sku, 0) + quantity
+
+            await self._hold(order_id, wanted)
+            hold_created = True
+
+            payment_id = await self._take_payment(
+                order_id,
+                quote["total_cents"],
+                submission,
+            )
+
+            await self.warehouse.commit_hold(order_id)
+
+            receipt = {
+                "order_id": order_id,
+                "payment_id": payment_id,
+                "charged_cents": quote["total_cents"],
+            }
+
+            self._completed[order_id] = receipt
+            self._completed_requests[order_id] = submission["request_key"]
+
+            return receipt
+
+        except asyncio.CancelledError:
+            if hold_created:
+                await self.warehouse.delete_hold(order_id)
             raise
 
-        await self.warehouse.commit_hold(order_id)
+        except (PaymentDeclined, GatewayTimeout):
+            if hold_created:
+                await self.warehouse.delete_hold(order_id)
+            raise
 
-        receipt = {
-            "order_id": order_id,
-            "payment_id": payment_id,
-            "charged_cents": quote["total_cents"],
-        }
-        self._completed[order_id] = receipt
-        return copy.deepcopy(receipt)
+        finally:
+            if self._inflight.get(order_id) is submission:
+                self._inflight.pop(order_id, None)
 
     async def _hold(self, order_id, wanted) -> None:
         locks = [
@@ -70,12 +143,16 @@ class DispatchService:
             for lock in reversed(acquired):
                 lock.release()
 
-    async def _take_payment(self, order_id, amount_cents) -> str:
+    async def _take_payment(self, order_id, amount_cents, submission=None):
         key = f"{order_id}:{uuid.uuid4().hex}"
 
         for attempt in range(PAYMENT_ATTEMPTS):
             try:
+                if attempt == 0 and submission is not None:
+                    submission["payment_started"] = True
+
                 return await self.gateway.charge(key, amount_cents)
+
             except GatewayTimeout:
                 if attempt == PAYMENT_ATTEMPTS - 1:
                     payment_id = await self.gateway.lookup(key)

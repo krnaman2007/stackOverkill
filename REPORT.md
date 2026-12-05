@@ -24,7 +24,10 @@
 | 13 | New idempotency key on each payment retry | 3 | HL-301 | Yes |
 | 14 | Concurrent orders oversell shared SKU | 3 | HL-302 | Yes |
 | 15 | Coupon omitted from charged quote | 3 | HL-303 | Yes |
-| 16 | Holds remain after payment timeout/decline | 3 | HL-304 | Yes* |
+| 16 | Holds remain after payment timeout/decline | 3 | HL-304 | Yes |
+| 17 | Different SKUs stall during slow payment | 3 | HL-305 | Yes |
+| 18 | Cancelling one caller disrupts a shared submission | 3 | HL-306 | Yes |
+| 19 | Same order ID accepts a different request | 3 | HL-307 | Yes |
 
 
 
@@ -264,11 +267,49 @@ Copy this block once for each bug.
 - **Why it happens:** The cleanup handler did not include `GatewayTimeout`.
 - **Your fix, and why it is correct:** Handle `PaymentDeclined` and `GatewayTimeout` from `_take_payment` in the cleanup path, call `await self.warehouse.delete_hold(order_id)`, and re-raise the exception. Keep `commit_hold` on the successful-payment path only, so a successful payment does not have its hold deleted before commit.
 - **A tempting fix that would be wrong, and why:** Putting `commit_hold` inside a broad `try` whose `except` deletes the hold can delete a hold after payment succeeded and cause `commit_hold` to fail with a missing-hold `KeyError`.
-- **How you checked your fix:** After correcting the cleanup placement, all 4 Stage 3 smoke tests passed. A separate direct test proving that a final `GatewayTimeout` releases the hold and restores availability was still pending when this report was updated.
+- **How you checked your fix:** After correcting the cleanup placement, `test_gateway_timeout_releases_hold` was added and passed. The complete Stage 3 suite later passed all 13 tests.
 - **What you tried that did not work:** A broad exception handler around both payment and `commit_hold` deleted the hold after successful payment and caused `KeyError: 'o-1'`. Cleanup must run only for payment failures; commit belongs on the success path.
 - **How you used AI on this bug** (tool, and the most useful hint it gave): Used AI to diagnose the `KeyError`, distinguish payment failure from successful payment, and correct the placement of `delete_hold` versus `commit_hold`.
 
+
+### Bug 17: Payment for one SKU blocked orders for unrelated SKUs
+- **Stage and ticket:** Stage 3, HL-305
+- **File and function:** `harbor/dispatch/service.py`, `_hold` and `_take_payment`
+- **Rule it breaks:** An order waiting on payment for one SKU must not block an order for a different SKU. Orders sharing SKUs must still avoid overselling and deadlocks.
+- **How to reproduce it:** Pause payment for an order containing one SKU, then submit another order for a different SKU. The second order should complete while the first payment remains paused.
+- **Why it happens:** Holding a broad lock across the payment wait would serialize unrelated orders and unnecessarily stall them.
+- **Your fix, and why it is correct:** Keep the per-SKU locks limited to availability checks and hold creation inside `_hold`, and release them in `finally` before payment processing. This lets unrelated SKU orders proceed while preserving sorted lock acquisition for overlapping SKUs.
+- **A tempting fix that would be wrong, and why:** Keeping SKU locks held until payment completes would make unrelated work wait behind a slow payment.
+- **How you checked your fix:** `test_slow_payment_does_not_stall_different_sku` and `test_opposite_sku_order_does_not_deadlock` passed. The complete `python run_tests.py 3` run passed all 13 tests.
+- **What you tried that did not work:** No alternative implementation was retained; holding locks only around `_hold` avoids cross-SKU payment stalling.
+- **How you used AI on this bug:** Used AI to discuss the lock issue and check the test cases.
+
+### Bug 18: Cancelling one caller could disrupt a shared order submission
+- **Stage and ticket:** Stage 3, HL-306
+- **File and function:** `harbor/dispatch/service.py`, `DispatchService.place_order` and `_submit_order`
+- **Rule it breaks:** Cancelling one caller must not cancel a shared submission while another caller is still waiting. Before the first payment request is sent, the submission should be cancelled and its hold cleaned up only when all callers have left. Once payment has started, the submission must continue in the background even if all callers cancel.
+- **How to reproduce it:** Start a submission with delayed payment and cancel a caller. Also test two callers sharing one submission and cancel only one of them. The remaining caller must still receive the result; after payment starts, cancellation of all callers must not stop the payment submission.
+- **Why it happens:** A caller directly awaiting the submission task could cancel work needed by other callers, and the service did not track active callers or whether payment had started.
+- **Your fix, and why it is correct:** Store one in-flight task per order, count active callers, await the shared task through `asyncio.shield()`, and mark when the first payment request starts. When a caller leaves, decrement the count; cancel the submission only if no callers remain, payment has not started, and the task is still running. Clean up a hold if the submission is cancelled before payment.
+- **A tempting fix that would be wrong, and why:** Cancelling the shared task whenever any caller cancels would interrupt other callers still waiting. Cancelling after payment starts could abandon a payment that may already have been taken.
+- **How you checked your fix:** `test_cancel_before_payment_releases_hold` and `test_cancel_after_payment_does_not_stop_submission` passed. The complete `python run_tests.py 3` run passed all 13 tests.
+- **What you tried that did not work:** No alternative implementation was retained; the shared task, caller count, and `asyncio.shield()` implement the required cancellation behavior.
+- **How you used AI on this bug:** Used AI to discuss the cancellation cases and check the tests.
+
+### Bug 19: Same order ID could be reused with a different cart or coupon
+- **Stage and ticket:** Stage 3, HL-307
+- **File and function:** `harbor/dispatch/service.py`, `DispatchService.place_order` and `_submit_order`
+- **Rule it breaks:** Reusing an `order_id` with the same total quantity per product and the same coupon should reuse the existing submission/result. If the total quantity for any product or the coupon differs, raise `OrderConflict`. This check applies to both in-flight and completed orders. A failed submission does not reserve the order ID permanently.
+- **How to reproduce it:** Complete an order, then submit the same `order_id` with a different quantity or coupon. Before the fix, `place_order` returned the old receipt without checking whether the new request matched. The same missing check existed while an order was still in flight.
+- **Why it happens:** The original completed-order check returned `_completed[order_id]` immediately, and the in-flight path reused the existing submission without comparing the new cart or coupon.
+- **Your fix, and why it is correct:** Added `_request_key(cart, coupon)`, which aggregates quantities by SKU and sorts the resulting SKU/quantity pairs before including the coupon. `place_order` compares this key against the stored request key for both completed and in-flight orders and raises `OrderConflict` on a mismatch. The request key is saved with the in-flight submission and recorded for completed orders only after success. Failed submissions remove their in-flight entry and do not create a completed record, so the order ID can be retried with a different request.
+- **A tempting fix that would be wrong, and why:** Comparing the raw cart list would reject equivalent carts with different line ordering or split lines, such as two lines of one unit versus one line of two units. The rule compares total quantities per product, not the original line layout.
+- **How you checked your fix:** Added four Stage 3 tests covering equivalent split quantities, different total quantities, different coupons, and a conflicting cart while the original submission is in flight. Ran `python run_tests.py 3`; all 13 tests passed.
+- **What you tried that did not work:** No alternative implementation was retained; the request key uses aggregated quantities so equivalent cart representations match.
+- **How you used AI on this bug:** Used AI to discuss the order ID checks and help review the tests.
+
 ## Anything else
-- `*` HL-304's cleanup behavior passed the 4 Stage 3 smoke tests, but the dedicated direct `GatewayTimeout` hold-cleanup test had not yet been added/run.
-- Stage 2 HL-204's nested-copy test was suggested; the Stage 2 smoke tests alone did not establish that exact case.
-- Stage 3's 4 smoke tests passed after the HL-304 correction. The separate HL-304 timeout cleanup test remained to be added and run.
+- Added and ran `test_gateway_timeout_releases_hold` for HL-304.
+- The Stage 2 HL-204 nested-copy case still needs a separate test.
+- After HL-305, HL-306 and HL-307, all 13 tests passed with `python run_tests.py 3`.
+- If an HL-307 submission fails, the same `order_id` can be used again with a different cart or coupon.
